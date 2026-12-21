@@ -1,0 +1,303 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<sbe:messageSchema xmlns:sbe="http://fixprotocol.io/2016/sbe"
+                   package="com.match.infrastructure.generated"
+                   id="1"
+                   version="13"
+                   semanticVersion="5.4"
+                   description="Match Order Schema - Optimized for Ultra-Low Latency"
+>
+    <!-- v13: units in the time field names, and every time is in microseconds. A clusterTimeUs field
+         holds epoch microseconds of cluster time: the engine's clamped log time, max(previous, entry
+         timestamp), deterministic across members. A sentAtUs field holds epoch microseconds of the
+         publisher's wall clock (leader-local, not deterministic); no frame carries the cluster time in
+         sentAtUs (an order command before the first EngineConfig is a counted drop with no egress). One
+         frame carries one unit. BookSnapshot and BookDelta carry clusterTimeUs at the end of their root
+         block (sinceVersion 13).
+         Version 13 is a clean genesis: no earlier frame is on its log and no earlier producer or consumer
+         speaks to it, so the sinceVersion attributes below 13 name no live wire. Retired template ids,
+         never reused: 1-3 (the legacy CreateOrder/CancelOrder/UpdateOrder lane), 4-6 (single-event
+         egress) and 28 (JournalCommandOutcome, replaced by ME journal schema 4 record 3). -->
+    <types>
+        <composite name="messageHeader" description="Message identifiers and length of message root">
+            <type name="blockLength" primitiveType="uint16"/>
+            <type name="templateId" primitiveType="uint16"/>
+            <type name="schemaId" primitiveType="uint16"/>
+            <type name="version" primitiveType="uint16"/>
+        </composite>
+        <enum name="OrderSide" encodingType="uint8">
+            <validValue name="BID">0</validValue>
+            <validValue name="ASK">1</validValue>
+        </enum>
+        <enum name="OrderStatus" encodingType="uint8">
+            <validValue name="NEW">0</validValue>
+            <validValue name="PARTIALLY_FILLED">1</validValue>
+            <validValue name="FILLED">2</validValue>
+            <validValue name="CANCELLED">3</validValue>
+            <validValue name="REJECTED">4</validValue>
+        </enum>
+        <enum name="BookUpdateType" encodingType="uint8">
+            <validValue name="NEW_LEVEL">0</validValue>
+            <validValue name="UPDATE_LEVEL">1</validValue>
+            <validValue name="DELETE_LEVEL">2</validValue>
+        </enum>
+        <!-- Order-book engine implementation selector, carried on EngineConfig so every
+             replica creates the SAME implementation from the logged config. -->
+        <enum name="EngineImpl" encodingType="uint8">
+            <validValue name="ARRAY">0</validValue>
+            <validValue name="DIRECT">1</validValue>
+        </enum>
+        <!-- Scope of a ReleaseCommandIds group entry (template 10). -->
+        <enum name="ReleaseScope" encodingType="uint8">
+            <validValue name="UP_TO">0</validValue>
+            <validValue name="ORDER">1</validValue>
+        </enum>
+        <!-- Group size encoding for variable-length groups -->
+        <composite name="groupSizeEncoding" description="Repeating group dimensions">
+            <type name="blockLength" primitiveType="uint16"/>
+            <type name="numInGroup" primitiveType="uint16"/>
+        </composite>
+        <!-- Order reject/terminal reason code carried on order-status egress (match#75).
+             Raw OrderRejectReason value (0=NONE on non-rejects; PRICE_OFF_TICK, PRICE_OUT_OF_RANGE,
+             OVERFLOW, INVALID_QUANTITY, MATCH_LIMIT, LEVEL_FULL, BOOK_FULL, WOULD_CROSS,
+             NO_LIQUIDITY, ORDER_NOT_FOUND, PROTECTION_PRICE and others on rejects/terminals). Codes never reach the nullValue 255. -->
+        <type name="RejectReasonCode" primitiveType="uint8" presence="optional" nullValue="255"/>
+        <!-- Fixed-length ASCII market symbol for EngineConfig.markets. char[16], null-padded. -->
+        <type name="Symbol" primitiveType="char" length="16" characterEncoding="ASCII"/>
+    </types>
+
+
+    <sbe:message name="DurableOrderCommand" id="9" sinceVersion="11">
+        <field name="commandIdHigh" id="1" type="int64"/>
+        <field name="commandIdLow" id="2" type="int64"/>
+        <field name="userId" id="3" type="int64"/>
+        <field name="omsOrderId" id="4" type="int64"/>
+        <field name="oldOrderId" id="5" type="int64"/>
+        <field name="price" id="6" type="int64"/>
+        <field name="quantity" id="7" type="int64"/>
+        <field name="budget" id="8" type="int64"/>
+        <field name="marketId" id="9" type="int32"/>
+        <field name="commandKind" id="10" type="uint8"/>
+        <field name="orderType" id="11" type="uint8"/>
+        <field name="orderSide" id="12" type="uint8"/>
+        <!-- 0 GTC, 1 IOC, 2 FOK. -->
+        <field name="timeInForce" id="13" type="uint8" sinceVersion="12"/>
+        <!-- UPDATE only, the old leg's remaining quantity as the core believed it at mint;
+             0 for CREATE and CANCEL. -->
+        <field name="expectedOldRemaining" id="14" type="int64" sinceVersion="12"/>
+    </sbe:message>
+
+    <!-- Command-id release (group of up to 48 entries, entry block 17). Served
+         after the genesis; before it the demuxer refuses it (no ledger exists yet). -->
+    <sbe:message name="ReleaseCommandIds" id="10" sinceVersion="12">
+        <!-- The core dispatchSeq of the group's first entry, diagnostics only. -->
+        <field name="releaseSeq" id="1" type="int64"/>
+        <group name="releases" id="10" dimensionType="groupSizeEncoding">
+            <field name="commandIdHigh" id="1" type="int64"/>
+            <field name="idLowFloor" id="2" type="int64"/>
+            <field name="scope" id="3" type="ReleaseScope"/>
+        </group>
+    </sbe:message>
+
+    <!-- Engine-creation config as a LOGGED ingress command, so every replica creates its
+         engines from values replicated via the cluster log, never from a node-local env/file. -->
+    <sbe:message name="EngineConfig" id="8" description="Engine-creation config replicated via the cluster log">
+        <!-- Monotonic config generation, so replicas can order engine-creation configs from the log. -->
+        <field name="configVersion" id="1" type="uint32"/>
+        <!-- Order-book implementation to create — an engine-creation value, replicated via the cluster log. -->
+        <field name="impl" id="2" type="EngineImpl"/>
+        <!-- Per-book order capacity — an engine-creation value, replicated via the cluster log. -->
+        <field name="bookCapacity" id="3" type="uint32"/>
+        <!-- Per-order match limit — an engine-creation value, replicated via the cluster log. -->
+        <field name="maxMatchesPerOrder" id="4" type="uint32"/>
+        <!-- Per-level open-order limit — an engine-creation value, replicated via the cluster log. -->
+        <field name="maxOrdersPerLevel" id="5" type="uint32"/>
+        <field name="behaviorVersion" id="6" type="uint32" sinceVersion="12"/>
+        <field name="commandLedgerCapacity" id="7" type="uint32" sinceVersion="12"/>
+        <field name="genesisId" id="8" type="int64" sinceVersion="12"/>
+        <field name="maxWireVersion" id="9" type="uint16" sinceVersion="12"/>
+        <!-- Markets to create engines for — replicated via the log so every replica builds the same set. -->
+        <group name="markets" id="10" dimensionType="groupSizeEncoding">
+            <field name="marketId" id="1" type="int32"/>
+            <!-- char[16] ASCII, null-padded (the Symbol type above — this wire's first string). -->
+            <field name="symbol" id="2" type="Symbol"/>
+            <!-- Fixed-point int64, same convention as every existing price field. -->
+            <field name="minPrice" id="3" type="int64"/>
+            <field name="maxPrice" id="4" type="int64"/>
+            <field name="tickSize" id="5" type="int64"/>
+        </group>
+    </sbe:message>
+
+    <!-- ========== CONTROL MESSAGES ========== -->
+
+    <!-- Cluster Heartbeat - Egress keep-warm sent by the leader to all sessions
+         when no market data has flowed for ~1s. Keeps gateway stale-egress
+         detection healthy during idle periods. Session liveness itself is
+         handled by Aeron's protocol-level keep-alive (AeronCluster.sendKeepAlive),
+         which never enters the Raft log. -->
+    <sbe:message name="ClusterHeartbeat" id="21" description="Cluster egress keep-warm heartbeat">
+        <!-- An Aeron cluster member id, always 0-2 today. -->
+        <field name="nodeId" id="1" type="uint8"/>
+        <field name="sentAtUs" id="2" type="int64" description="epoch microseconds of the publisher's wall clock"/>
+        <!-- The recorded genesisId; 0 while the ME is unbound (before the genesis). -->
+        <field name="meEpoch" id="3" type="int64" sinceVersion="12"/>
+    </sbe:message>
+
+    <!-- ========== EGRESS BATCH MESSAGES (Cluster to Gateway) ========== -->
+
+    <!-- Book Snapshot - Full order book state with bid/ask levels -->
+    <sbe:message name="BookSnapshot" id="22" description="Order book snapshot with all levels">
+        <field name="marketId" id="1" type="int32"/>
+        <field name="sentAtUs" id="2" type="int64" description="epoch microseconds of the publisher's wall clock"/>
+        <field name="bidVersion" id="3" type="int64"/>
+        <field name="askVersion" id="4" type="int64"/>
+        <!-- Single monotonic per-book version: derived from the Aeron log
+             position of the last mutating command, so it is deterministic
+             across replicas and never regresses across restarts/failovers.
+             Chains snapshots and deltas for client-side stitching. -->
+        <field name="bookVersion" id="5" type="int64" sinceVersion="4"/>
+        <!-- The clamped log time of the command that set bookVersion. Both ride the ME snapshot,
+             so a restored member and one that never restarted publish the same pair for a quiet
+             market. 0 with bookVersion 0 (a market no command has touched). -->
+        <field name="clusterTimeUs" id="6" type="int64" sinceVersion="13" description="epoch microseconds of cluster time"/>
+        <group name="bids" id="10" dimensionType="groupSizeEncoding">
+            <field name="price" id="1" type="int64"/>
+            <field name="quantity" id="2" type="int64"/>
+            <field name="orderCount" id="3" type="int32"/>
+        </group>
+        <group name="asks" id="11" dimensionType="groupSizeEncoding">
+            <field name="price" id="1" type="int64"/>
+            <field name="quantity" id="2" type="int64"/>
+            <field name="orderCount" id="3" type="int32"/>
+        </group>
+    </sbe:message>
+
+    <!-- Trades Batch - Aggregated trades within flush interval -->
+    <sbe:message name="TradesBatch" id="23" description="Batch of aggregated trades">
+        <field name="marketId" id="1" type="int32"/>
+        <field name="sentAtUs" id="2" type="int64" description="epoch microseconds of the publisher's wall clock"/>
+        <group name="trades" id="10" dimensionType="groupSizeEncoding">
+            <field name="price" id="1" type="int64"/>
+            <field name="quantity" id="2" type="int64"/>
+            <field name="tradeCount" id="3" type="int32"/>
+            <field name="clusterTimeUs" id="4" type="int64" description="epoch microseconds of cluster time"/>
+            <!-- Taker (aggressor) side of the aggregated bucket: trades are
+                 aggregated per (price, taker side), so every entry has a uniform side. -->
+            <field name="takerSide" id="5" type="OrderSide" sinceVersion="5"/>
+            <!-- (#136) The tradeId of the FIRST (min-tradeId) trade folded into this
+                 aggregation bucket. Trades arrive from the engine in monotonic tradeId order,
+                 so the bucket's first trade carries the minimum id; it never changes as later
+                 trades merge into the same (price, taker-side) bucket. Gives consumers a stable,
+                 deterministic key for candle-OPEN selection (#136) and D-2 dedup. -->
+            <field name="firstTradeId" id="6" type="int64"/>
+        </group>
+    </sbe:message>
+
+    <!-- Order Status Batch - Multiple order status updates -->
+    <!-- P1.2 (match#31): OMS -> cluster request to re-emit the open-order set
+         (logged/deterministic command; only the leader emits the reply). Sent on
+         egress reconnect and on detected statusSeq/tradeId gaps. -->
+    <sbe:message name="RequestOpenOrdersSnapshot" id="7" description="OMS requests an OpenOrdersSnapshot egress">
+        <field name="requestId" id="1" type="int64"/>
+    </sbe:message>
+
+    <!-- P1.2 (match#31): cluster -> OMS open-order membership snapshot, chunked.
+         snapshotMaxOrderId is the orderId generator's value at emission: OMS only
+         terminalizes absent orders with clusterOrderId <= this cutoff (orders
+         created after the snapshot are legitimately missing from it). -->
+    <sbe:message name="OpenOrdersSnapshot" id="27" description="Open-order membership snapshot for OMS reconciliation">
+        <field name="requestId" id="1" type="int64"/>
+        <field name="snapshotMaxOrderId" id="2" type="int64"/>
+        <field name="chunkIndex" id="3" type="int32"/>
+        <field name="isLast" id="4" type="uint8"/>
+        <group name="orders" id="10" dimensionType="groupSizeEncoding">
+            <field name="orderId" id="1" type="int64"/>
+            <field name="omsOrderId" id="2" type="int64"/>
+        </group>
+    </sbe:message>
+
+    <sbe:message name="OrderStatusBatch" id="24" description="Batch of order status updates">
+        <field name="marketId" id="1" type="int32"/>
+        <field name="sentAtUs" id="2" type="int64" description="epoch microseconds of the publisher's wall clock"/>
+        <group name="orders" id="10" dimensionType="groupSizeEncoding">
+            <field name="orderId" id="1" type="int64"/>
+            <field name="userId" id="2" type="int64"/>
+            <field name="status" id="3" type="OrderStatus"/>
+            <field name="price" id="4" type="int64"/>
+            <field name="remainingQty" id="5" type="int64"/>
+            <field name="filledQty" id="6" type="int64"/>
+            <field name="side" id="7" type="OrderSide"/>
+            <!-- Field id 8 (a per-entry wall-clock timestamp) is retired; clusterTimeUs below is
+                 the per-entry time. -->
+            <field name="omsOrderId" id="9" type="int64"/>
+            <!-- P1.2 (match#31): per-market monotonic sequence assigned at the
+                 drop-or-buffer decision, so publisher-side drops surface as gaps
+                 the OMS can detect. Resets on leader change (OMS rebaselines on
+                 reconnect). -->
+            <field name="statusSeq" id="11" type="int64" sinceVersion="3"/>
+            <!-- match#75: engine reject/terminal reason, per-order. 0 = NONE on non-rejects. -->
+            <field name="rejectReason" id="12" type="RejectReasonCode" sinceVersion="6"/>
+            <!-- Layer 2 (egressSeq): the Aeron log position of the command that produced this
+                 event (deterministic across replicas, monotonic across leaders — the bookVersion
+                 source). Gives the OMS ONE order key spanning both the status and trade egress
+                 streams (which flush trades-before-statuses). ORDER KEY ONLY: the log position is
+                 SPARSE (advances for any logged entry, e.g. flush timers) and NON-UNIQUE (all
+                 events of one command share it) — compare with <, tolerate gaps and ties; NEVER
+                 build a contiguous gap-detector or wait-for-next reorder buffer on it (statusSeq/
+                 tradeId stay the dense gap-detect sequences). -->
+            <field name="egressSeq" id="13" type="int64" sinceVersion="7"/>
+            <!-- The DETERMINISTIC cluster timestamp of the command that produced this
+                 status, carried per-entry (event.getTimestamp(), set as the cluster timestamp on
+                 PublishEvent from the acceptOrder cluster parameter). -->
+            <field name="clusterTimeUs" id="14" type="int64" description="epoch microseconds of cluster time"/>
+        </group>
+    </sbe:message>
+
+    <!-- Trade Execution Batch - Full per-trade details for OMS settlement -->
+    <sbe:message name="TradeExecutionBatch" id="26" description="Batch of individual trade executions with full details">
+        <field name="marketId" id="1" type="int32"/>
+        <field name="sentAtUs" id="2" type="int64" description="epoch microseconds of the publisher's wall clock"/>
+        <group name="trades" id="10" dimensionType="groupSizeEncoding">
+            <field name="tradeId" id="1" type="int64"/>
+            <field name="takerOrderId" id="2" type="int64"/>
+            <field name="makerOrderId" id="3" type="int64"/>
+            <field name="takerUserId" id="4" type="int64"/>
+            <field name="makerUserId" id="5" type="int64"/>
+            <field name="price" id="6" type="int64"/>
+            <field name="quantity" id="7" type="int64"/>
+            <field name="takerSide" id="8" type="OrderSide"/>
+            <field name="takerOmsOrderId" id="9" type="int64"/>
+            <field name="makerOmsOrderId" id="10" type="int64"/>
+            <!-- Layer 2 (egressSeq): same as OrderStatusBatch.orders.egressSeq — the log position
+                 of the command that produced this trade, so the OMS has one monotonic order key
+                 across the status and trade streams. -->
+            <field name="egressSeq" id="11" type="int64" sinceVersion="7"/>
+            <!-- The DETERMINISTIC cluster timestamp of the command that produced this
+                 trade, carried per-entry (event.getTimestamp(), the acceptOrder cluster
+                 parameter). Same per-entry cluster time as OrderStatusBatch.orders.clusterTimeUs. -->
+            <field name="clusterTimeUs" id="12" type="int64" description="epoch microseconds of cluster time"/>
+        </group>
+    </sbe:message>
+
+    <!-- Book Delta - Incremental book level changes (reduces bandwidth vs full snapshots) -->
+    <sbe:message name="BookDelta" id="25" description="Incremental book level changes">
+        <field name="marketId" id="1" type="int32"/>
+        <field name="sentAtUs" id="2" type="int64" description="epoch microseconds of the publisher's wall clock"/>
+        <field name="bidVersion" id="3" type="int64"/>
+        <field name="askVersion" id="4" type="int64"/>
+        <!-- Book-version chain: this delta advances the book from
+             fromVersion to bookVersion. A client whose current version is not
+             fromVersion has missed an update and must re-snapshot. -->
+        <field name="bookVersion" id="5" type="int64" sinceVersion="4"/>
+        <field name="fromVersion" id="6" type="int64" sinceVersion="4"/>
+        <!-- As BookSnapshot.clusterTimeUs: the clamped log time of the last change of the book. -->
+        <field name="clusterTimeUs" id="7" type="int64" sinceVersion="13" description="epoch microseconds of cluster time"/>
+        <group name="changes" id="10" dimensionType="groupSizeEncoding">
+            <field name="price" id="1" type="int64"/>
+            <field name="quantity" id="2" type="int64"/>
+            <field name="orderCount" id="3" type="int32"/>
+            <field name="side" id="4" type="OrderSide"/>
+            <field name="updateType" id="5" type="BookUpdateType"/>
+        </group>
+    </sbe:message>
+
+</sbe:messageSchema>

@@ -1,0 +1,11 @@
+# Partial fill, then a SNAPSHOT round-trip (a simulated restart into a fresh engine), then
+# complete the fill across the restart. The event stream and IDs must be continuous — proving
+# snapshot/restore is invisible to subsequent matching. (EngineSnapshotReplayTest proves the
+# programmatic with/without-snapshot equivalence.)
+GENESIS behaviour=2
+MARKET BTC_USD
+CLOCK 1000
+DCREATE u=100 side=ASK px=60000.0 qty=1.0 oms=1 attempt=0
+DCREATE u=200 side=BID px=60000.0 qty=0.5 oms=2 attempt=0
+SNAPSHOT
+DCREATE u=201 side=BID px=60000.0 qty=0.5 oms=3 attempt=0
